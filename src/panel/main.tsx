@@ -1,12 +1,14 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { createRoot } from 'react-dom/client';
-import { ArrowUp, ArrowUpRight, ArrowRight, Check, ChevronDown, Copy, FileText, MessageCircle, Plus, RefreshCw, Search, Settings2, Square, X, Play, Download, LoaderCircle, AlertCircle, Focus, Undo2, ListChecks, ChevronsDown, Check as CheckMark, X as CrossMark, RotateCcw } from 'lucide-react';
+import { ArrowUp, ArrowUpRight, ArrowRight, Check, ChevronDown, Copy, FileText, MessageCircle, Plus, RefreshCw, Search, Settings2, Square, X, Play, Download, LoaderCircle, AlertCircle, Focus, Undo2, ListChecks, ChevronsDown, Check as CheckMark, X as CrossMark, RotateCcw, History as HistoryIcon } from 'lucide-react';
 import '@fontsource-variable/geist';
 import './style.css';
-import { api, isExtension, readSaved, rememberVideo, save } from './api';
+import { api, forgetVideo, isExtension, lookUpVideo, readAll, readSaved, rememberVideo, save } from './api';
+import { HistoryView } from './HistoryView';
 import { demoTranscript, demoVideo } from './demo';
 import { formatTime, formatDuration, passageAround, readingTimeMinutes, segmentsAround, videoIdFromUrl, wordCount } from '../shared/transcript';
 import { asDiagram, mermaidSource, visualText } from '../shared/visual';
+import { buildLibrary, type LibraryEntry, type VideoMeta } from '../shared/library';
 import type { Answer, AnswerPart, AnswerVisual, ChatMessage, Citation, Health, ProviderId, Quiz, QuizQuestion, Transcript, Video } from '../shared/types';
 
 declare const __CUE_BUILT__: string;
@@ -106,6 +108,9 @@ function App() {
   const [copied, setCopied] = useState('');
   const [clearConfirm, setClearConfirm] = useState(false);
   const [videoDetails, setVideoDetails] = useState(false);
+  const [historyOpen, setHistoryOpen] = useState(false);
+  const [history, setHistory] = useState<LibraryEntry[] | null>(null);
+  const savedMeta = useRef<{ id: string; title: string; key: string } | null>(null);
   const current = useRef('');
   const focusRef = useRef(false);
   const checkpointRef = useRef<number | null>(null);
@@ -215,6 +220,20 @@ function App() {
     }
   }, []);
 
+  // The history names videos by what their page said. Only the page's own state is kept — never the
+  // stand-in made from the tab title while the content script is still loading.
+  function rememberMeta(next: Video) {
+    const title = next.title.trim();
+    if (!title) return;
+    const last = savedMeta.current;
+    // Just after YouTube moves to another video, the heading still shows the previous one's title.
+    if (last && last.id !== next.id && last.title === title) return;
+    const meta: VideoMeta = { title, channel: next.channel.trim(), duration: Math.round(next.duration) || 0 };
+    const key = `${next.id}\n${meta.title}\n${meta.channel}\n${meta.duration}`;
+    if (last?.key === key) return;
+    savedMeta.current = { id: next.id, title, key };
+    void save(`meta:${next.id}`, meta);
+  }
   useEffect(() => {
     let closed = false, polling = false;
     async function sync() {
@@ -224,6 +243,7 @@ function App() {
         let nextTabId: number | null = null;
         let pageFocus: boolean | null = null;
         let nextPlayback: { ok: boolean; reason: string } | null = null;
+        let fromPage = preview;
         if (!preview) {
           const [active] = await chrome.tabs.query({ active: true, currentWindow: true });
           const nextId = active?.url ? videoIdFromUrl(active.url) : null;
@@ -232,12 +252,14 @@ function App() {
             try {
               const state = await chrome.tabs.sendMessage(active.id, { type: 'CUE_STATE' });
               nextVideo = state.video;
+              fromPage = Boolean(state.video);
               if (typeof state.focus === 'boolean') pageFocus = state.focus;
               if (state.playback) nextPlayback = state.playback;
             } catch { nextVideo = { id: nextId, title: active.title?.replace(/ - YouTube$/, '') || 'YouTube video', channel: '', currentTime: 0, duration: 0 }; }
           }
         }
         if (closed) return;
+        if (nextVideo && fromPage) rememberMeta(nextVideo);
         const nextKey = nextVideo ? `${nextTabId}:${nextVideo.id}` : 'none';
         if (current.current === nextKey) {
           if (nextVideo && !preview) { setVideo(nextVideo); trackPosition(nextVideo); }
@@ -245,6 +267,8 @@ function App() {
         }
         current.current = nextKey;
         restored.current = '';
+        // A different video took the tab (one picked from the history, or another tab): show it.
+        setHistoryOpen(false);
         answerController.current?.abort(); loadController.current?.abort();
         setBusy(false); setVideo(nextVideo); setTabId(nextTabId); setMessages([]); setDraft(''); setQuery(''); setError(''); setClearConfirm(false); setPlayback(null);
         lastPosition.current = nextVideo ? { t: nextVideo.currentTime, at: Date.now() } : null;
@@ -522,6 +546,50 @@ function App() {
       setToast(next ? 'Focus mode on' : 'Focus mode off');
     } catch { setToast('Refresh the YouTube tab to connect Cue, then try again.'); }
   }
+  // The history is read from storage each time it is shown, so it is never a stale copy.
+  const historyWanted = historyOpen || mode === 'no-video';
+  useEffect(() => {
+    if (!historyWanted) return;
+    let live = true;
+    (async () => {
+      const entries = buildLibrary(await readAll());
+      if (!live) return;
+      setHistory(entries);
+      const unnamed = entries.filter(entry => !entry.title);
+      const name = async () => {
+        for (let entry = unnamed.shift(); entry && live; entry = unnamed.shift()) {
+          const meta = await lookUpVideo(entry.id);
+          if (!meta || !live) continue;
+          await save(`meta:${entry.id}`, meta);
+          setHistory(list => list?.map(item => item.id === entry!.id ? { ...item, ...meta } : item) ?? list);
+        }
+      };
+      await Promise.all([name(), name(), name(), name()]);
+    })();
+    return () => { live = false; };
+  }, [historyWanted]);
+  async function openFromHistory(entry: LibraryEntry, newTab: boolean) {
+    if (entry.id === video?.id && !newTab) { setHistoryOpen(false); return; }
+    const url = `https://www.youtube.com/watch?v=${entry.id}`;
+    if (preview) { window.open(url, '_blank', 'noopener'); return; }
+    try {
+      const [active] = await chrome.tabs.query({ active: true, currentWindow: true });
+      // A YouTube tab is reused, the way a link on YouTube would be; any other page is left alone.
+      if (!newTab && active?.id != null && /^https:\/\/(www|m)\.youtube\.com\//.test(active.url || '')) await chrome.tabs.update(active.id, { url });
+      else await chrome.tabs.create({ url, active: !newTab });
+    } catch { setToast('Could not open that video. Try again.'); }
+  }
+  async function deleteFromHistory(id: string) {
+    await forgetVideo(id);
+    if (id === video?.id) {
+      answerController.current?.abort(); setBusy(false); setMessages([]); setError(''); setDraft(''); setCheckpoint(null);
+      openQuizSetup();
+      savedMeta.current = null;
+    }
+    setHistory(list => list?.filter(entry => entry.id !== id) ?? list);
+    setToast('Deleted from history');
+  }
+  const historyShown = historyOpen || (mode === 'no-video' && Boolean(history?.length));
   const segments = transcript?.segments.filter(s => s.text.toLocaleLowerCase().includes(query.toLocaleLowerCase())) || [];
   const currentSegment = transcript?.segments.findLast(s => s.start <= (video?.currentTime || 0));
   const ready = mode === 'ready' && Boolean(transcript);
@@ -537,10 +605,13 @@ function App() {
   const quizCorrect = quizAnswers.filter(answer => answer?.correct).length;
   return <div className="app">
     <header className="topbar"><div className="brand"><Mark /><span>Cue</span>{preview && <span className="preview-chip" title="Sample video, live answers from the local service">Preview</span>}</div><div className="top-actions">
-      {video && <button className={`icon-button ${focus ? 'is-on' : ''}`} aria-pressed={focus} aria-label="Focus mode" title={focus ? 'Turn focus mode off' : 'Focus mode: hide recommendations and comments'} onClick={() => void toggleFocus()}><Focus size={18}/></button>}
-      {messages.length > 0 && <button className="icon-button" aria-label="New conversation" title="New conversation" onClick={() => setClearConfirm(true)}><Plus size={18}/></button>}
+      {video && !historyShown && <button className={`icon-button ${focus ? 'is-on' : ''}`} aria-pressed={focus} aria-label="Focus mode" title={focus ? 'Turn focus mode off' : 'Focus mode: hide recommendations and comments'} onClick={() => void toggleFocus()}><Focus size={18}/></button>}
+      {messages.length > 0 && !historyShown && <button className="icon-button" aria-label="New conversation" title="New conversation" onClick={() => setClearConfirm(true)}><Plus size={18}/></button>}
+      {video && <button className={`icon-button ${historyOpen ? 'is-on' : ''}`} aria-pressed={historyOpen} aria-label="History" title={historyOpen ? 'Back to the video' : 'History: videos you asked about or quizzed on'} onClick={() => setHistoryOpen(open => !open)}><HistoryIcon size={18}/></button>}
       <button className="icon-button" aria-label="Settings" title="Settings" onClick={() => setSettings(true)}><Settings2 size={18}/></button>
     </div></header>
+    {historyShown && <main className="main"><HistoryView entries={history} currentId={video?.id ?? null} sampleId={preview ? demoVideo.id : undefined} onOpen={(entry, newTab) => void openFromHistory(entry, newTab)} onDelete={id => void deleteFromHistory(id)} onClose={video ? () => setHistoryOpen(false) : undefined}/></main>}
+    {!historyShown && <>
     {clearConfirm && <div className="clear-confirm"><p>Clear this video's conversation?</p><button onClick={() => setClearConfirm(false)}>Keep it</button><button className="text-strong" onClick={() => { answerController.current?.abort(); setBusy(false); setMessages([]); setError(''); void save(storageKey.current, []); setClearConfirm(false); }}>Clear</button></div>}
     {video && <section className="video-context" aria-label="Current video">
       <div className="thumbnail">{preview ? <div className="sample-cover"><span>Make<br/>room.</span><Play size={12} fill="currentColor"/></div> : <img src={`https://i.ytimg.com/vi/${video.id}/mqdefault.jpg`} alt=""/>}</div>
@@ -550,7 +621,7 @@ function App() {
     {video && <nav className="tabs" aria-label="Video assistant"><button className={tab === 'ask' ? 'selected' : ''} onClick={() => setTab('ask')} aria-current={tab === 'ask' ? 'page' : undefined}><MessageCircle size={15}/>Ask</button><button className={tab === 'transcript' ? 'selected' : ''} onClick={() => setTab('transcript')} aria-current={tab === 'transcript' ? 'page' : undefined}><FileText size={15}/>Transcript</button><button className={tab === 'quiz' ? 'selected' : ''} onClick={() => setTab('quiz')} aria-current={tab === 'quiz' ? 'page' : undefined}><ListChecks size={15}/>Quiz</button><span className="tab-spacer"/>{tab === 'transcript' && ready && <button className="icon-button" title="Download transcript" aria-label="Download transcript" onClick={download}><Download size={15}/></button>}</nav>}
     <main className={`main ${tab === 'transcript' ? 'transcript-main' : ''}`}>
       {playback && !playback.ok && video && <div className="playback-notice" role="status"><AlertCircle size={15}/><div><p>YouTube can't play this video in this browser.</p><span>{playback.reason}</span><button onClick={() => { if (!preview) void chrome.tabs.reload(tabId!); }}><RefreshCw size={12}/>Reload the page</button></div></div>}
-      {mode === 'no-video' && <div className="empty-state no-video"><Mark /><h1>A question for your video.</h1><p>Open a YouTube video, then come back to Cue.</p><a className="primary-button" href="https://www.youtube.com" target="_blank" rel="noreferrer">Open YouTube <ArrowUpRight size={16}/></a></div>}
+      {mode === 'no-video' && history !== null && <div className="empty-state no-video"><Mark /><h1>A question for your video.</h1><p>Open a YouTube video, then come back to Cue.</p><a className="primary-button" href="https://www.youtube.com" target="_blank" rel="noreferrer">Open YouTube <ArrowUpRight size={16}/></a></div>}
       {mode === 'loading' && <div className="loading-state" role="status"><LoaderCircle className="spin" size={18}/><h2>{loadLabel}</h2></div>}
       {mode === 'missing' && <div className="empty-state"><FileText size={26}/><h2>No transcript yet</h2><p>{error}</p><button className="secondary-button" onClick={() => video && void loadTranscript(video, tabId)}><RefreshCw size={14}/>Try again</button><p className="small-note">Some videos don't have captions available.</p></div>}
       {ready && tab === 'ask' && <>
@@ -664,9 +735,10 @@ function App() {
         </div>}
       </>}
     </main>
-    {video && tab === 'ask' && <footer className="composer-area">{(connectionError || health?.configured === false) && <button className="connection-notice" onClick={() => setSettings(true)}><AlertCircle size={13}/>{health?.configured === false ? 'No model available — start Ollama or add a key' : 'Local service is offline'}<ArrowRight size={13}/></button>}<form className={`composer ${busy ? 'is-busy' : ''}`} onSubmit={e => { e.preventDefault(); void ask(draft, messages, true); }}><label className="sr-only" htmlFor="question">Ask about this video</label><textarea id="question" ref={input} rows={2} maxLength={2000} value={draft} disabled={!ready} onChange={e => setDraft(e.target.value)} placeholder={messages.length ? 'Ask a follow-up…' : 'Ask about this video…'} onKeyDown={e => { if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) { e.preventDefault(); void ask(draft, messages, true); } }}/><div className="composer-bottom">{busy && <span>Reading the transcript</span>}{busy ? <button className="send-button" type="button" onClick={stop} aria-label="Stop answer"><Square size={13} fill="currentColor"/></button> : <button className="send-button" type="submit" disabled={!ready || !draft.trim()} aria-label="Send question"><ArrowUp size={18}/></button>}</div></form></footer>}
+    </>}
+    {video && tab === 'ask' && !historyShown && <footer className="composer-area">{(connectionError || health?.configured === false) && <button className="connection-notice" onClick={() => setSettings(true)}><AlertCircle size={13}/>{health?.configured === false ? 'No model available — start Ollama or add a key' : 'Local service is offline'}<ArrowRight size={13}/></button>}<form className={`composer ${busy ? 'is-busy' : ''}`} onSubmit={e => { e.preventDefault(); void ask(draft, messages, true); }}><label className="sr-only" htmlFor="question">Ask about this video</label><textarea id="question" ref={input} rows={2} maxLength={2000} value={draft} disabled={!ready} onChange={e => setDraft(e.target.value)} placeholder={messages.length ? 'Ask a follow-up…' : 'Ask about this video…'} onKeyDown={e => { if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) { e.preventDefault(); void ask(draft, messages, true); } }}/><div className="composer-bottom">{busy && <span>Reading the transcript</span>}{busy ? <button className="send-button" type="button" onClick={stop} aria-label="Stop answer"><Square size={13} fill="currentColor"/></button> : <button className="send-button" type="submit" disabled={!ready || !draft.trim()} aria-label="Send question"><ArrowUp size={18}/></button>}</div></form></footer>}
     <div className={`toast ${toast ? 'visible' : ''}`} role="status">{toast}</div>
-    <dialog ref={settingsDialog} className="settings-dialog" onCancel={() => setSettings(false)} onClick={e => { if (e.target === settingsDialog.current) setSettings(false); }}><div className="settings-inner"><div className="settings-header"><h2>Settings</h2><button className="icon-button" aria-label="Close settings" onClick={() => setSettings(false)}><X size={18}/></button></div><section className="setting-section"><div className="setting-title"><span>Model</span><span className={`connection-status ${health?.configured ? 'connected' : ''}`}>{health?.configured ? 'Connected' : 'Offline'}</span></div><label className="model-row"><span className="sr-only">Model</span><select aria-label="Model" value={modelValue} disabled={!localModels.length && !cloudModels.length} onChange={e => { const raw = e.target.value; const cut = raw.indexOf(':'); updatePreferences({ choice: { provider: raw.slice(0, cut) as ProviderId, model: raw.slice(cut + 1) } }); }}>{localModels.length > 0 && <optgroup label="This computer">{localModels.map(m => <option key={`ollama:${m}`} value={`ollama:${m}`}>{m}</option>)}</optgroup>}{cloudModels.length > 0 && <optgroup label="DeepInfra">{cloudModels.map(m => <option key={`deepinfra:${m}`} value={`deepinfra:${m}`}>{m}</option>)}</optgroup>}</select></label><p className="settings-help">{chosenLocal ? 'Runs on this computer. Nothing leaves the machine.' : 'Transcript passages go to DeepInfra for each question.'}</p>{price && <p className="settings-help model-price">{dollars(price.input)} in · {dollars(price.output)} out per million tokens</p>}{connectionError && <p className="settings-help">{connectionError}</p>}{health && !health.configured && <p className="settings-help">Start Ollama with "ollama serve", or add DEEPINFRA_API_KEY to .env.local.</p>}<button className="text-button" onClick={() => void checkHealth()}><RefreshCw size={13}/>Rescan models</button></section><section className="setting-section"><label className="setting-row"><span><span className="setting-title">Play after jumping</span><span className="settings-help">Resume the video at a cited moment.</span></span><input className="switch" type="checkbox" checked={playOnJump} onChange={e => updatePreferences({ playOnJump: e.target.checked })}/></label><label className="setting-row appearance"><span>Appearance</span><select value={theme} onChange={e => updatePreferences({ theme: e.target.value })}><option value="light">Light</option><option value="dark">Dark</option></select></label></section><section className="setting-section privacy-note"><p>Your API key stays in the local service. Questions and transcript passages go to DeepInfra only when a cloud model is selected.</p><p>Conversations, drafts and quiz progress are saved in this browser for your last 150 videos.</p></section><div className="settings-footer"><span>Cue <span>0.1</span></span><span title={new Date(__CUE_BUILT__).toISOString()}>built {new Date(__CUE_BUILT__).toLocaleString(undefined, { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' })}</span></div></div></dialog>
+    <dialog ref={settingsDialog} className="settings-dialog" onCancel={() => setSettings(false)} onClick={e => { if (e.target === settingsDialog.current) setSettings(false); }}><div className="settings-inner"><div className="settings-header"><h2>Settings</h2><button className="icon-button" aria-label="Close settings" onClick={() => setSettings(false)}><X size={18}/></button></div><section className="setting-section"><div className="setting-title"><span>Model</span><span className={`connection-status ${health?.configured ? 'connected' : ''}`}>{health?.configured ? 'Connected' : 'Offline'}</span></div><label className="model-row"><span className="sr-only">Model</span><select aria-label="Model" value={modelValue} disabled={!localModels.length && !cloudModels.length} onChange={e => { const raw = e.target.value; const cut = raw.indexOf(':'); updatePreferences({ choice: { provider: raw.slice(0, cut) as ProviderId, model: raw.slice(cut + 1) } }); }}>{localModels.length > 0 && <optgroup label="This computer">{localModels.map(m => <option key={`ollama:${m}`} value={`ollama:${m}`}>{m}</option>)}</optgroup>}{cloudModels.length > 0 && <optgroup label="DeepInfra">{cloudModels.map(m => <option key={`deepinfra:${m}`} value={`deepinfra:${m}`}>{m}</option>)}</optgroup>}</select></label><p className="settings-help">{chosenLocal ? 'Runs on this computer. Nothing leaves the machine.' : 'Transcript passages go to DeepInfra for each question.'}</p>{price && <p className="settings-help model-price">{dollars(price.input)} in · {dollars(price.output)} out per million tokens</p>}{connectionError && <p className="settings-help">{connectionError}</p>}{health && !health.configured && <p className="settings-help">Start Ollama with "ollama serve", or add DEEPINFRA_API_KEY to .env.local.</p>}<button className="text-button" onClick={() => void checkHealth()}><RefreshCw size={13}/>Rescan models</button></section><section className="setting-section"><label className="setting-row"><span><span className="setting-title">Play after jumping</span><span className="settings-help">Resume the video at a cited moment.</span></span><input className="switch" type="checkbox" checked={playOnJump} onChange={e => updatePreferences({ playOnJump: e.target.checked })}/></label><label className="setting-row appearance"><span>Appearance</span><select value={theme} onChange={e => updatePreferences({ theme: e.target.value })}><option value="light">Light</option><option value="dark">Dark</option></select></label></section><section className="setting-section privacy-note"><p>Your API key stays in the local service. Questions and transcript passages go to DeepInfra only when a cloud model is selected.</p><p>Conversations, drafts and quiz progress are saved in this browser. History keeps the last 150 videos you asked about or quizzed on.</p></section><div className="settings-footer"><span>Cue <span>0.1</span></span><span title={new Date(__CUE_BUILT__).toISOString()}>built {new Date(__CUE_BUILT__).toLocaleString(undefined, { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' })}</span></div></div></dialog>
   </div>;
 }
 createRoot(document.getElementById('root')!).render(<App/>);

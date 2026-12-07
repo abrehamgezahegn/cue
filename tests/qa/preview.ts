@@ -201,6 +201,68 @@ await check('conversation survives a reload', async () => {
   return `${messages} answers restored`;
 });
 
+await check('history lists past videos, searches, sorts, deletes and returns', async () => {
+  // Two earlier videos, as the panel would have saved them; the sample video is the one open now.
+  await page.evaluate(`(() => {
+    const now = Date.now(), day = 86400000;
+    const recent = JSON.parse(localStorage.getItem('recent-videos') || '{}');
+    recent['qa-old'] = now - 40 * day; recent['qa-mid'] = now - 3 * day;
+    localStorage.setItem('recent-videos', JSON.stringify(recent));
+    localStorage.setItem('meta:qa-old', JSON.stringify({ title: 'Deep Dive into LLMs', channel: 'Zebra Lab', duration: 12600 }));
+    localStorage.setItem('chat:qa-old', JSON.stringify([{ id: 'a', role: 'user', text: 'Can the reward model be gamed?' }, { id: 'b', role: 'assistant', text: 'Yes, reinforcement learning finds adversarial inputs.' }]));
+    localStorage.setItem('quiz:qa-old', JSON.stringify({ videoId: 'qa-old', quiz: { questions: [{}, {}, {}] }, answers: [{ correct: true }, { correct: false }, { correct: true }], done: true }));
+    localStorage.setItem('meta:qa-mid', JSON.stringify({ title: 'Attention explained', channel: 'Zebra Lab', duration: 900 }));
+    localStorage.setItem('chat:qa-mid', JSON.stringify([{ id: 'a', role: 'user', text: 'What does a query vector do?' }]));
+  })()`);
+  await page.getByRole('button', { name: 'History', exact: true }).click();
+  await page.locator('.history-row').first().waitFor({ timeout: 10000 });
+  const titles = () => page.locator('.history-title').allInnerTexts();
+  const listed = await titles();
+  if (listed.length !== 3) fail(`expected 3 videos, got ${listed.join(' | ')}`);
+  if (listed[0] !== 'Make room for focused work') fail(`the open video is not first: ${listed[0]}`);
+  const open = (await page.locator('.history-row.current .history-activity').innerText()).trim();
+  if (!/\d+ questions? · .*Open now/.test(open)) fail(`current row says "${open}"`);
+  if (!/Quiz 2\/3 correct/.test(await page.locator('.history-row').nth(2).innerText())) fail('quiz score missing from the old video');
+
+  // Every word must match one video; a match inside an answer shows that answer.
+  const search = page.getByRole('textbox', { name: 'Search history' });
+  await search.fill('zebra adversarial');
+  if ((await titles()).join() !== 'Deep Dive into LLMs') fail(`search found ${(await titles()).join(' | ')}`);
+  const snippet = await page.locator('.history-snippet').innerText();
+  if (!/Answer/.test(snippet) || !(await page.locator('.history-snippet mark').count())) fail(`snippet "${snippet}"`);
+  await search.fill('zebra lab');
+  if ((await page.locator('.history-count').innerText()).trim().split('\n')[0] !== '2 of 3 videos') fail(`count "${await page.locator('.history-count').innerText()}"`);
+  await page.getByRole('button', { name: 'Clear history search' }).click();
+
+  await page.getByLabel('Sort history').selectOption('title');
+  const sorted = await titles();
+  if (sorted.join(' | ') !== 'Attention explained | Deep Dive into LLMs | Make room for focused work') fail(`title order ${sorted.join(' | ')}`);
+  await page.setViewportSize({ width: 320, height: 860 });
+  if (await page.locator('body').evaluate(el => el.scrollWidth > innerWidth)) fail('history overflows at 320px');
+  await page.setViewportSize({ width: 400, height: 860 });
+
+  // Deleting asks first, then removes the stored conversation too.
+  await page.getByRole('button', { name: 'Delete Attention explained from history' }).click();
+  await page.getByRole('group', { name: 'Confirm delete' }).getByRole('button', { name: 'Keep it' }).click();
+  if ((await titles()).length !== 3) fail('"Keep it" deleted anyway');
+  await page.getByRole('button', { name: 'Delete Attention explained from history' }).click();
+  await page.getByRole('group', { name: 'Confirm delete' }).getByRole('button', { name: 'Delete' }).click();
+  await page.waitForTimeout(300);
+  if ((await titles()).includes('Attention explained')) fail('the deleted video is still listed');
+  if (await page.evaluate(`localStorage.getItem('chat:qa-mid')`)) fail('the deleted conversation is still stored');
+
+  // The order survives a reload; picking the open video goes back to it.
+  await page.reload();
+  await page.locator('.composer textarea:not([disabled])').waitFor({ timeout: 60000 });
+  await page.getByRole('button', { name: 'History', exact: true }).click();
+  if (await page.getByLabel('Sort history').inputValue() !== 'title') fail('sort order was not kept');
+  await page.locator('.history-row.current .history-link').click();
+  await page.locator('.composer textarea:not([disabled])').waitFor({ timeout: 10000 });
+  if (await page.locator('.history').count()) fail('history stayed open');
+  await page.evaluate(`['meta:qa-old', 'chat:qa-old', 'quiz:qa-old', 'meta:qa-mid', 'history-view'].forEach(key => localStorage.removeItem(key))`);
+  return `${listed.length} videos, search + snippet, title sort, delete, back`;
+});
+
 await check('a half-written question survives a reload', async () => {
   const text = 'half-written question about the second point';
   await page.locator('#question').fill(text);

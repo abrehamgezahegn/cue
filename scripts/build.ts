@@ -19,7 +19,7 @@ await writeFile('outputs/extension/manifest.json', JSON.stringify({
     { matches: ['https://www.youtube.com/*', 'https://m.youtube.com/*'], js: ['page.js'], run_at: 'document_start', world: 'MAIN' },
     { matches: ['https://www.youtube.com/*', 'https://m.youtube.com/*'], js: ['content.js'], run_at: 'document_start' },
   ],
-  content_security_policy: { extension_pages: "script-src 'self'; object-src 'self'; connect-src http://127.0.0.1:4317; img-src 'self' https://i.ytimg.com; style-src 'self' 'unsafe-inline'; font-src 'self'" },
+  content_security_policy: { extension_pages: "script-src 'self'; object-src 'self'; connect-src http://127.0.0.1:4317 https://www.youtube.com/oembed; img-src 'self' https://i.ytimg.com; style-src 'self' 'unsafe-inline'; font-src 'self'" },
 }, null, 2));
 // Small dependency-free PNG encoder for the extension's play-and-bracket mark.
 const { deflateSync } = await import('node:zlib');

@@ -36,6 +36,9 @@ database. Transcripts are cached on your disk, and conversations stay in the bro
   and a paragraph marked against a rubric) at four difficulties: easy, medium, hard, and S tier.
   Star a question you found interesting and ask for a deeper round on just those passages.
 - **Transcript.** The full transcript, searchable, with every row clickable. Download it as text. The meta line shows the passage count, word count and an estimated reading time.
+- **History.** Every video you asked about or took a quiz on, searchable by title, channel, and the
+  questions and answers themselves, sortable by date, title, channel or how much you asked. Pick one to
+  go back to it with the conversation intact.
 - **Return chip.** Every jump you make, from Cue or from YouTube's own scrubber or chapter list,
   leaves a `↩ 6:07` chip that takes you back to where you were.
 - **Focus mode.** Hides recommendations, comments, the masthead, shelves and end screens, leaving
