@@ -242,6 +242,44 @@ await check('unplayable video: panel names the reason and the jump fails honestl
   return `${notice.slice(0, 60)} | ${seek.error.slice(0, 40)}`;
 });
 
+// ------------------------------------------------------------------ history
+await check('history names videos, finds them and opens one in the YouTube tab', async () => {
+  // A conversation saved before Cue kept titles: the history has to ask YouTube for its name.
+  const OLD = 'zduSFxRajkE';
+  await worker.evaluate(async id => {
+    await chrome.storage.local.remove([`meta:${id}`, `chat:${id}`, `quiz:${id}`, `view:${id}`, 'history-view']);
+    await chrome.storage.local.set({ [`chat:${id}`]: [{ id: 'qa', role: 'user', text: 'Why does tokenization break arithmetic?' }] });
+  }, OLD);
+  await longVideo.bringToFront();
+  // The panel follows the active tab and closes the history when another video takes it, so wait until it
+  // has moved back from the tabs the previous checks opened and closed.
+  await longPanel.locator(`.thumbnail img[src*="${LONG}"]`).waitFor({ timeout: 15000 });
+  await longPanel.getByRole('button', { name: 'History', exact: true }).click();
+  const current = longPanel.locator('.history-row.current');
+  await current.waitFor({ timeout: 10000 });
+  const title = (await current.locator('.history-title').innerText()).replace(/\s+/g, ' ').trim();
+  const pageTitle = (await longVideo.locator('ytd-watch-metadata h1').first().innerText()).replace(/\s+/g, ' ').trim();
+  if (title !== pageTitle) fail(`history calls the open video "${title}", the page says "${pageTitle}"`);
+  if (!/question/.test(await current.locator('.history-activity').innerText())) fail('the open video shows no questions');
+  const old = longPanel.locator('.history-row', { has: longPanel.locator(`a[href$="${OLD}"]`) });
+  await old.locator('.history-title', { hasNotText: 'YouTube video' }).waitFor({ timeout: 15000 });
+  const named = (await old.locator('.history-title').innerText()).trim();
+  if (!/token/i.test(named)) fail(`old video named "${named}"`);
+
+  const search = longPanel.getByRole('textbox', { name: 'Search history' });
+  await search.fill('arithmetic');
+  const found = await longPanel.locator('.history-title').allInnerTexts();
+  if (found.length !== 1 || found[0] !== named) fail(`searching a question found ${found.join(' | ') || 'nothing'}`);
+  await old.locator('.history-link').click();
+  await longVideo.waitForURL(url => url.searchParams.get('v') === OLD, { timeout: 20000 });
+  await longPanel.locator('.history').waitFor({ state: 'detached', timeout: 15000 });
+  const seconds = await waitReady(longPanel);
+  const asked = (await longPanel.locator('.user-message').first().innerText()).trim();
+  if (asked !== 'Why does tokenization break arithmetic?') fail(`the panel shows "${asked}" for the reopened video`);
+  await worker.evaluate(async id => chrome.storage.local.remove([`chat:${id}`, 'history-view']), OLD);
+  return `"${title.slice(0, 30)}" from the page, "${named.slice(0, 30)}" from YouTube, reopened and ready in ${seconds}s`;
+});
+
 await check('no page errors across every page', async () => {
   if (pageErrors.length) fail(pageErrors[0]);
   return 'clean';

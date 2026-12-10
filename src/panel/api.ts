@@ -1,6 +1,7 @@
 import type { Health, Transcript, Answer, AnswerVisual, ChatMessage, Grade, Quiz, Target } from '../shared/types';
 export interface Clarification { text: string; model: string }
 import { requestFailureMessage } from '../shared/errors';
+import { buildLibrary, videoKey, videoKinds, videosToKeep, type VideoMeta } from '../shared/library';
 declare const __CUE_TOKEN__: string;
 export const isExtension = Boolean(globalThis.chrome?.runtime?.id);
 const base = 'http://127.0.0.1:4317';
@@ -72,23 +73,57 @@ export async function save(key: string, value: unknown) {
   } catch { /* The current conversation remains usable when storage is full. */ }
 }
 
-// Per-video keys are `<kind>:<videoId>`. The most recently opened videos keep theirs; older ones are
-// dropped so storage cannot grow without bound.
+async function readStore(): Promise<Record<string, unknown>> {
+  if (isExtension) { await carryOver(); return chrome.storage.local.get(null); }
+  return Object.fromEntries(Object.keys(localStorage).map(key => {
+    try { return [key, JSON.parse(localStorage.getItem(key) || 'null')]; } catch { return [key, null]; }
+  }));
+}
+/** Everything Cue keeps in this browser, read in one pass for the history. */
+export async function readAll(): Promise<Record<string, unknown>> {
+  try { return await readStore(); } catch { return {}; }
+}
+
+// Per-video keys are `<kind>:<videoId>`. The most recently opened videos keep theirs, and so do the most
+// recent ones with a conversation or a quiz; the rest are dropped so storage cannot grow without bound.
 const keptVideos = 150;
-const videoKinds = ['chat', 'checkpoint', 'quiz', 'draft', 'quiz-drafts', 'view'];
 export async function rememberVideo(videoId: string) {
   const recent = { ...await readSaved<Record<string, number>>('recent-videos', {}), [videoId]: Date.now() };
-  const ids = Object.keys(recent).sort((a, b) => recent[b] - recent[a]);
-  if (ids.length <= keptVideos) { await save('recent-videos', recent); return; }
-  const kept = new Set(ids.slice(0, keptVideos));
-  await save('recent-videos', Object.fromEntries([...kept].map(id => [id, recent[id]])));
+  if (Object.keys(recent).length <= keptVideos) { await save('recent-videos', recent); return; }
   try {
-    const all = isExtension ? Object.keys(await chrome.storage.local.get(null)) : Object.keys(localStorage);
-    const stale = all.filter(key => {
-      const cut = key.indexOf(':');
-      return cut > 0 && videoKinds.includes(key.slice(0, cut)) && !kept.has(key.slice(cut + 1));
-    });
+    const store = await readStore();
+    const used = new Set(buildLibrary(store).map(entry => entry.id));
+    // A conversation saved before opening times were recorded has none; it still counts as used.
+    for (const id of used) recent[id] ??= 0;
+    const kept = videosToKeep(recent, used, keptVideos);
+    await save('recent-videos', Object.fromEntries([...kept].map(id => [id, recent[id]])));
+    const stale = Object.keys(store).filter(key => { const parsed = videoKey(key); return parsed && !kept.has(parsed.id); });
     if (!stale.length) return;
     if (isExtension) await chrome.storage.local.remove(stale); else stale.forEach(key => localStorage.removeItem(key));
-  } catch { /* Pruning is housekeeping; a failure leaves everything in place. */ }
+  } catch { await save('recent-videos', recent); /* Pruning is housekeeping; a failure leaves everything in place. */ }
+}
+/** Deletes everything Cue saved for a video — conversation, quiz, drafts, place — and so its history entry. */
+export async function forgetVideo(videoId: string) {
+  const keys = videoKinds.map(kind => `${kind}:${videoId}`);
+  try {
+    if (isExtension) { await carryOver(); await chrome.storage.local.remove(keys); }
+    else keys.forEach(key => localStorage.removeItem(key));
+  } catch { /* Left in place; the history shows it again next time. */ }
+  const recent = await readSaved<Record<string, number>>('recent-videos', {});
+  if (videoId in recent) { delete recent[videoId]; await save('recent-videos', recent); }
+}
+// Conversations saved before Cue kept titles have none. YouTube's oEmbed endpoint names a public video
+// without a key or cookies; a video it cannot name (private, deleted) is asked about once per panel.
+const looked = new Set<string>();
+export async function lookUpVideo(videoId: string): Promise<VideoMeta | null> {
+  if (!isExtension || looked.has(videoId)) return null;
+  looked.add(videoId);
+  try {
+    const page = `https://www.youtube.com/watch?v=${encodeURIComponent(videoId)}`;
+    const response = await fetch(`https://www.youtube.com/oembed?format=json&url=${encodeURIComponent(page)}`, { credentials: 'omit', signal: AbortSignal.timeout(8000) });
+    if (!response.ok) return null;
+    const data = await response.json();
+    const title = typeof data?.title === 'string' ? data.title.trim() : '';
+    return title ? { title, channel: typeof data.author_name === 'string' ? data.author_name.trim() : '', duration: 0 } : null;
+  } catch { return null; }
 }

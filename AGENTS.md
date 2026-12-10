@@ -22,12 +22,13 @@ The local service serves that same folder at `http://127.0.0.1:4317` as a standa
 ```
 src/panel/      React panel: main.tsx (all UI), api.ts, demo.ts, style.css (hand-written, one line)
 src/extension/  content.ts (isolated world), page.ts (MAIN world), background.ts
-src/shared/     transcript.ts (captions parsing, formatTime, videoIdFromUrl), types.ts
+src/shared/     transcript.ts (captions parsing, formatTime, videoIdFromUrl), types.ts,
+                library.ts (history: build, search, sort, retention — pure, unit-tested)
 server/         index.ts (routes, auth, static), answer.ts (retrieval+prompt+validation),
                 providers.ts (DeepInfra + Ollama), transcript.ts (source order+cache),
                 ytdlp.ts (binary), cache.ts (disk), config.ts
 scripts/        build.ts, install-ytdlp.ts, smoke.ts
-tests/          core.test.ts, cache.test.ts, qa/preview.ts + qa/extension.ts (Playwright QA),
+tests/          core.test.ts, cache.test.ts, library.test.ts, qa/preview.ts + qa/extension.ts (Playwright QA),
                 browser.ts (legacy, needs an executablePath)
 docs/screenshots/    README images. Regenerate with npm run screenshots (+ screenshot-hero.ts).
 work/           scratch: probes, QA profiles, design.md. Gitignored.
@@ -49,7 +50,9 @@ bin/yt-dlp      downloaded binary (36 MB). Gitignored.
   them. Session storage was cleared with the browser; it is migrated once and no longer written. Saves for
   a video wait until its saved state has been read back (`restored` ref), or the empty first paint would
   overwrite it. A suggestion click must not clear the composer. A question left unanswered (Stop, reload)
-  shows "Ask again". The last 150 videos keep their state (`rememberVideo`).
+  shows "Ask again". The 150 most recently opened videos keep their state, and so do the 150 most recent
+  with a conversation or a quiz (`rememberVideo`, `videosToKeep`): videos only glanced at with the panel
+  open must never push the history out.
 - **No marketing copy in the UI.** No taglines, no "Ready to ask", no "Made for the curious".
   Labels either carry information or don't ship.
 - **Never run a model larger than the machine can hold.** This is a 16 GB M2 Pro: keep local
@@ -198,6 +201,18 @@ client is untrusted (usually too much anonymous traffic), not that the URL is wr
   match against `answer` + `accept`, with an "I said that" self-override because a paraphrase cannot be
   graded by string comparison. Questions that fail validation are dropped, and a short result triggers
   one regeneration — never pad a quiz with ungrounded questions to reach the requested count.
+- **History** (`src/panel/HistoryView.tsx`, `src/shared/library.ts`): the clock button in the top bar, and
+  the whole panel when the active tab is not a YouTube video. It lists every video with a question asked or a
+  quiz written — never one that was merely open — and is **read from storage each time it is shown**
+  (`buildLibrary(readAll())`), not kept as a second index that could drift. Titles come from a `meta:<id>`
+  key the panel writes from the page's own state (never the tab-title stand-in used while the content
+  script loads, and never a title equal to the previous video's — YouTube's heading lags a navigation).
+  Conversations saved before `meta:` existed are named once through YouTube's oEmbed endpoint
+  (`lookUpVideo`, `credentials: 'omit'`; the CSP allows `connect-src https://www.youtube.com/oembed` only).
+  Search needs every word somewhere in the title, channel, questions or answers; when the title does not
+  explain a match, the question or answer that does is shown under it. Sort and search are saved
+  (`history-view`). Picking a video reuses the active tab when it is on YouTube and opens a new tab
+  otherwise (Cmd/Ctrl/middle-click: always a new tab). Delete asks first and removes every per-video key.
 - **Failures name the real cause.** A failed request probes `/api/health` before deciding what to say:
   timeout, "dropped the connection while answering", or "cannot reach its local service". The three
   look identical to `fetch`, and telling someone to run `npm start` when the service is up and merely
