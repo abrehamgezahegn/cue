@@ -525,9 +525,19 @@ function App() {
     try { await navigator.clipboard.writeText(text); setCopied(message.id); setTimeout(() => setCopied(''), 2000); }
     catch { setToast('Could not copy. Select the answer text to copy it.'); }
   }
+  function transcriptText() {
+    if (!transcript || !video) return '';
+    return `${video.title}\n\n${transcript.segments.map(s => `${formatTime(s.start)}  ${s.text}`).join('\n\n')}`;
+  }
+  async function copyTranscript() {
+    const text = transcriptText();
+    if (!text) return;
+    try { await navigator.clipboard.writeText(text); setCopied('transcript'); setTimeout(() => setCopied(''), 2000); }
+    catch { setToast('Could not copy. Use Download to save the transcript instead.'); }
+  }
   function download() {
-    if (!transcript || !video) return;
-    const text = `${video.title}\n\n${transcript.segments.map(s => `${formatTime(s.start)}  ${s.text}`).join('\n\n')}`;
+    const text = transcriptText();
+    if (!text || !video) return;
     const url = URL.createObjectURL(new Blob([text], { type: 'text/plain' }));
     const a = document.createElement('a'); a.href = url; a.download = `cue-${video.id}-transcript.txt`; a.click(); setTimeout(() => URL.revokeObjectURL(url), 1000);
   }
@@ -618,7 +628,7 @@ function App() {
       {checkpoint !== null && <button className="checkpoint-chip" title={`Back to where you were: ${formatTime(checkpoint)}`} onClick={() => void backToHeld()} aria-label={`Back to ${formatTime(checkpoint)}`}><Undo2 size={13}/>{formatTime(checkpoint)}</button>}
       <div className="video-details"><button className="video-title-button" aria-expanded={videoDetails} aria-label="Video details" onClick={() => setVideoDetails(v => !v)}><h1 title={video.title}>{video.title}</h1><ChevronDown size={13} className={videoDetails ? 'expanded' : ''}/></button>{videoDetails && <p>{video.channel || 'YouTube'}{video.duration > 0 && <><span className="separator">·</span><span>{formatTime(video.duration)}</span></>}</p>}</div>
     </section>}
-    {video && <nav className="tabs" aria-label="Video assistant"><button className={tab === 'ask' ? 'selected' : ''} onClick={() => setTab('ask')} aria-current={tab === 'ask' ? 'page' : undefined}><MessageCircle size={15}/>Ask</button><button className={tab === 'transcript' ? 'selected' : ''} onClick={() => setTab('transcript')} aria-current={tab === 'transcript' ? 'page' : undefined}><FileText size={15}/>Transcript</button><button className={tab === 'quiz' ? 'selected' : ''} onClick={() => setTab('quiz')} aria-current={tab === 'quiz' ? 'page' : undefined}><ListChecks size={15}/>Quiz</button><span className="tab-spacer"/>{tab === 'transcript' && ready && <button className="icon-button" title="Download transcript" aria-label="Download transcript" onClick={download}><Download size={15}/></button>}</nav>}
+    {video && <nav className="tabs" aria-label="Video assistant"><button className={tab === 'ask' ? 'selected' : ''} onClick={() => setTab('ask')} aria-current={tab === 'ask' ? 'page' : undefined}><MessageCircle size={15}/>Ask</button><button className={tab === 'transcript' ? 'selected' : ''} onClick={() => setTab('transcript')} aria-current={tab === 'transcript' ? 'page' : undefined}><FileText size={15}/>Transcript</button><button className={tab === 'quiz' ? 'selected' : ''} onClick={() => setTab('quiz')} aria-current={tab === 'quiz' ? 'page' : undefined}><ListChecks size={15}/>Quiz</button><span className="tab-spacer"/>{tab === 'transcript' && ready && <button className="icon-button" title={copied === 'transcript' ? 'Copied' : 'Copy transcript'} aria-label={copied === 'transcript' ? 'Transcript copied' : 'Copy transcript'} onClick={() => void copyTranscript()}>{copied === 'transcript' ? <Check size={15}/> : <Copy size={15}/>}</button>}{tab === 'transcript' && ready && <button className="icon-button" title="Download transcript" aria-label="Download transcript" onClick={download}><Download size={15}/></button>}</nav>}
     <main className={`main ${tab === 'transcript' ? 'transcript-main' : ''}`}>
       {playback && !playback.ok && video && <div className="playback-notice" role="status"><AlertCircle size={15}/><div><p>YouTube can't play this video in this browser.</p><span>{playback.reason}</span><button onClick={() => { if (!preview) void chrome.tabs.reload(tabId!); }}><RefreshCw size={12}/>Reload the page</button></div></div>}
       {mode === 'no-video' && history !== null && <div className="empty-state no-video"><Mark /><h1>A question for your video.</h1><p>Open a YouTube video, then come back to Cue.</p><a className="primary-button" href="https://www.youtube.com" target="_blank" rel="noreferrer">Open YouTube <ArrowUpRight size={16}/></a></div>}
